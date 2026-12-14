@@ -6,14 +6,14 @@ todos:
     content: Add ANALYTICS_API.heatmap and .summary, AnalyticsPeriod, HeatmapResponse, SummaryResponse, PeriodStats, ChartPoint and Streaks to packages/shared
     status: completed
   - id: daily-stats-migration
-    content: Migration adding eight value columns and statsVersion to daily_stats and dropping workedSec and restSec
-    status: pending
+    content: Migration adding nine value columns and statsVersion to daily_stats and dropping workedSec and restSec
+    status: completed
   - id: day-bounds
     content: Chained day bounds in clientDay.ts (a day starts where the previous stored day ended)
     status: pending
   - id: day-compute
     content: AnalyticsStore queries and one AnalyticsService day computation for the time splits and owned counts
-    status: pending
+    status: completed
   - id: store-due-days
     content: Wait rule in finalizeDueDays and the one-time rebuild of version 1 rows
     status: pending
@@ -123,7 +123,7 @@ A phase's hours appear as soon as that phase closes. A cycle appears in counts o
 
 ## Per-day values (locked)
 
-The migration drops `workedSec` and `restSec` from `daily_stats` and adds the columns below. `deliberationSec` and `pausedSec` stay with their M3.5 definitions. All new columns are integers, not null, default 0.
+The migration drops `workedSec` and `restSec` from `daily_stats` and adds the columns below. `deliberationSec` and `pausedSec` stay with their M3.5 definitions. All new value columns are integers, not null, default 0; `statsVersion` defaults to 1.
 
 | Column | Kind | Definition |
 | --- | --- | --- |

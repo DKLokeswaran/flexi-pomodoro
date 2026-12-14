@@ -6,10 +6,7 @@ import { fileURLToPath } from "node:url";
 import { openDatabase } from "./db/index.js";
 import { AnalyticsService } from "./services/analytics.service.js";
 import { SettingsService } from "./services/settings.service.js";
-import {
-  SessionError,
-  SessionService,
-} from "./services/session.service.js";
+import { SessionError, SessionService } from "./services/session.service.js";
 import { registerRoutes } from "./routes/index.js";
 import { IntervalScheduler } from "./scheduler.js";
 import { clientDateAt } from "./utils/clientDay.js";
@@ -63,10 +60,7 @@ export async function buildApp() {
     await session.hydrateFromStore();
     await session.runRecoveryTick(Date.now());
   } catch (error) {
-    if (
-      error instanceof SessionError &&
-      error.code === "CORRUPT_RUNTIME"
-    ) {
+    if (error instanceof SessionError && error.code === "CORRUPT_RUNTIME") {
       app.log.error(
         { err: error },
         "corrupt session_runtime; abandoning interrupted session",
@@ -79,7 +73,8 @@ export async function buildApp() {
 
   await registerRoutes(app, { settings, session, analytics });
 
-  // Catch up any client-timezone days missed while the process was down.
+  // Recompute pre-M4 rows, then catch up days missed while the process was down.
+  await analytics.rebuildStaleDays();
   await analytics.finalizeDueDays();
   let lastSeenClientDate = clientDateAt(Date.now(), settings.get().timezone);
 

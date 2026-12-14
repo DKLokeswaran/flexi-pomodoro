@@ -1,9 +1,16 @@
 import {
   overlapSecFromIso,
-  type TodayStats,
   type TodayStatsResponse,
 } from "@flexi-pomodoro/shared";
-import type { AnalyticsStore } from "../db/stores/analyticsStore.js";
+import type {
+  AnalyticsStore,
+  CompletedCycleRow,
+  CompletedSessionRow,
+  PauseSliceClosedRow,
+  PlannedWorkClosedRow,
+  RestClosedRow,
+  TimedClosedRow,
+} from "../db/stores/analyticsStore.js";
 import type { SettingsService } from "./settings.service.js";
 import {
   addClientDays,
@@ -13,11 +20,27 @@ import {
 } from "../utils/clientDay.js";
 import { msToIso } from "../utils/iso.js";
 
-const EMPTY_STATS: TodayStats = {
-  workedSec: 0,
-  deliberationSec: 0,
-  restSec: 0,
-  pausedSec: 0,
+/** Stamped on every `daily_stats` row written by the M4 day computation. */
+export const DAILY_STATS_VERSION = 2;
+
+/** Every per-day value derived from the raw phase and session rows. */
+export type DayValues = {
+  plannedWorkSec: number;
+  extendedWorkSec: number;
+  shortRestSec: number;
+  longRestSec: number;
+  cyclesCompleted: number;
+  cyclesExtended: number;
+  extendedCycleSec: number;
+  sessionsCompleted: number;
+  completedSessionCycles: number;
+  deliberationSec: number;
+  pausedSec: number;
+};
+
+type DayComputation = {
+  bounds: ClientDayBounds;
+  values: DayValues;
 };
 
 /** Day-bound analytics: open-day aggregate + finalized `daily_stats` catch-up. */
@@ -35,18 +58,48 @@ export class AnalyticsService {
 
   /**
    * Closed-phase totals for one client-timezone calendar date
-   * (`YYYY-MM-DD` in `settings.timezone`).
+   * (`YYYY-MM-DD` in `settings.timezone`), derived from its stored parts.
    */
   async dayStats(clientDate: string): Promise<TodayStatsResponse> {
-    const timeZone = this.settings.get().timezone;
-    const bounds = dayBoundsIso(clientDate, timeZone);
-    const totals = await this.aggregateDay(bounds);
+    const { bounds, values } = await this.computeDayForDate(clientDate);
     return {
       clientDate,
       dayStart: bounds.dayStart,
       dayEnd: bounds.dayEnd,
-      ...totals,
+      workedSec: values.plannedWorkSec + values.extendedWorkSec,
+      restSec: values.shortRestSec + values.longRestSec,
+      deliberationSec: values.deliberationSec,
+      pausedSec: values.pausedSec,
     };
+  }
+
+  /**
+   * Recompute every row written by an older computation version, using its
+   * own stored window, then stamp it with the current version.
+   */
+  async rebuildStaleDays(): Promise<void> {
+    const stale =
+      await this.store.listDailyStatsBelowVersion(DAILY_STATS_VERSION);
+    if (stale.length === 0) return;
+
+    const finalizedAt = msToIso(Date.now());
+    for (const row of stale) {
+      const bounds: ClientDayBounds = {
+        dayStart: row.dayStart,
+        dayEnd: row.dayEnd,
+        dayStartMs: Date.parse(row.dayStart),
+        dayEndMs: Date.parse(row.dayEnd),
+      };
+      const values = await this.computeDayValues(bounds);
+      await this.store.upsertDailyStats({
+        clientDate: row.clientDate,
+        dayStart: row.dayStart,
+        dayEnd: row.dayEnd,
+        ...values,
+        statsVersion: DAILY_STATS_VERSION,
+        finalizedAt,
+      });
+    }
   }
 
   /**
@@ -64,15 +117,13 @@ export class AnalyticsService {
     if (cursor === null) return;
 
     while (cursor <= yesterdayClient) {
-      const day = await this.dayStats(cursor);
+      const { bounds, values } = await this.computeDayForDate(cursor);
       await this.store.upsertDailyStats({
-        clientDate: day.clientDate,
-        dayStart: day.dayStart,
-        dayEnd: day.dayEnd,
-        workedSec: day.workedSec,
-        deliberationSec: day.deliberationSec,
-        restSec: day.restSec,
-        pausedSec: day.pausedSec,
+        clientDate: cursor,
+        dayStart: bounds.dayStart,
+        dayEnd: bounds.dayEnd,
+        ...values,
+        statsVersion: DAILY_STATS_VERSION,
         finalizedAt: msToIso(nowMs),
       });
       cursor = addClientDays(cursor, 1);
@@ -80,87 +131,64 @@ export class AnalyticsService {
   }
 
   /**
-   * Overlap-clip closed phases into `TodayStats` for the given client-day
-   * bounds (ISO strings for SQL; ms for clipping).
+   * Every per-day value for the half-open client-day window: time values are
+   * overlap-clipped, counts belong to the day that owns their start instant.
    */
-  private async aggregateDay(bounds: ClientDayBounds): Promise<TodayStats> {
-    const { dayStart, dayEnd, dayStartMs, dayEndMs } = bounds;
+  async computeDayValues(bounds: ClientDayBounds): Promise<DayValues> {
+    const { dayStart, dayEnd } = bounds;
 
-    const [plannedWork, pauseSlices, extendedWork, decisions, acks, rests] =
-      await Promise.all([
-        this.store.listClosedPlannedWorkOverlapping(dayStart, dayEnd),
-        this.store.listClosedPauseSlicesOverlapping(dayStart, dayEnd),
-        this.store.listClosedExtendedWorkOverlapping(dayStart, dayEnd),
-        this.store.listClosedDecisionsOverlapping(dayStart, dayEnd),
-        this.store.listClosedShortRestAcksOverlapping(dayStart, dayEnd),
-        this.store.listClosedRestsOverlapping(dayStart, dayEnd),
-      ]);
+    const [
+      plannedWork,
+      pauseSlices,
+      extendedWork,
+      decisions,
+      acks,
+      rests,
+      cycles,
+      sessions,
+    ] = await Promise.all([
+      this.store.listClosedPlannedWorkOverlapping(dayStart, dayEnd),
+      this.store.listClosedPauseSlicesOverlapping(dayStart, dayEnd),
+      this.store.listClosedExtendedWorkOverlapping(dayStart, dayEnd),
+      this.store.listClosedDecisionsOverlapping(dayStart, dayEnd),
+      this.store.listClosedShortRestAcksOverlapping(dayStart, dayEnd),
+      this.store.listClosedRestsWithKindOverlapping(dayStart, dayEnd),
+      this.store.listCompletedCyclesStarting(dayStart, dayEnd),
+      this.store.listCompletedSessionsStarting(dayStart, dayEnd),
+    ]);
 
-    const pauseByPlannedWork = new Map<string, number>();
-    let pausedSec = 0;
-    for (const slice of pauseSlices) {
-      const clipped = overlapSecFromIso(
-        slice.startedAt,
-        slice.endedAt,
-        dayStartMs,
-        dayEndMs,
-      );
-      pausedSec += clipped;
-      pauseByPlannedWork.set(
-        slice.plannedWorkPhaseId,
-        (pauseByPlannedWork.get(slice.plannedWorkPhaseId) ?? 0) + clipped,
-      );
-    }
+    const { pausedSec, pauseByPlannedWork } = sumPauses(pauseSlices, bounds);
+    const plannedWorkSec = sumPlannedWorkSec(
+      plannedWork,
+      pauseByPlannedWork,
+      bounds,
+    );
+    const extendedWorkSec = sumOverlapSec(extendedWork, bounds);
+    const { shortRestSec, longRestSec } = sumRestSec(rests, bounds);
+    const { cyclesCompleted, cyclesExtended, extendedCycleSec } =
+      sumCycles(cycles);
+    const { sessionsCompleted, completedSessionCycles } = sumSessions(sessions);
+    const deliberationSec = sumOverlapSec([...decisions, ...acks], bounds);
 
-    let workedSec = 0;
-    for (const row of plannedWork) {
-      const wall = overlapSecFromIso(
-        row.startedAt,
-        row.endedAt,
-        dayStartMs,
-        dayEndMs,
-      );
-      const paused = pauseByPlannedWork.get(row.id) ?? 0;
-      workedSec += Math.max(0, wall - paused);
-    }
-    for (const row of extendedWork) {
-      workedSec += overlapSecFromIso(
-        row.startedAt,
-        row.endedAt,
-        dayStartMs,
-        dayEndMs,
-      );
-    }
+    return {
+      plannedWorkSec,
+      extendedWorkSec,
+      shortRestSec,
+      longRestSec,
+      cyclesCompleted,
+      cyclesExtended,
+      extendedCycleSec,
+      sessionsCompleted,
+      completedSessionCycles,
+      deliberationSec,
+      pausedSec,
+    };
+  }
 
-    let deliberationSec = 0;
-    for (const row of decisions) {
-      deliberationSec += overlapSecFromIso(
-        row.startedAt,
-        row.endedAt,
-        dayStartMs,
-        dayEndMs,
-      );
-    }
-    for (const row of acks) {
-      deliberationSec += overlapSecFromIso(
-        row.startedAt,
-        row.endedAt,
-        dayStartMs,
-        dayEndMs,
-      );
-    }
-
-    let restSec = 0;
-    for (const row of rests) {
-      restSec += overlapSecFromIso(
-        row.startedAt,
-        row.endedAt,
-        dayStartMs,
-        dayEndMs,
-      );
-    }
-
-    return { workedSec, deliberationSec, restSec, pausedSec };
+  /** Bounds plus values for one client-date window. */
+  private async computeDayForDate(clientDate: string): Promise<DayComputation> {
+    const bounds = dayBoundsIso(clientDate, this.settings.get().timezone);
+    return { bounds, values: await this.computeDayValues(bounds) };
   }
 
   /**
@@ -192,4 +220,113 @@ export class AnalyticsService {
   }
 }
 
-export { EMPTY_STATS as EMPTY_TODAY_STATS };
+/** Overlap-clipped total for a set of closed time rows. */
+function sumOverlapSec(
+  rows: readonly TimedClosedRow[],
+  bounds: ClientDayBounds,
+): number {
+  return rows.reduce(
+    (sum, row) =>
+      sum +
+      overlapSecFromIso(
+        row.startedAt,
+        row.endedAt,
+        bounds.dayStartMs,
+        bounds.dayEndMs,
+      ),
+    0,
+  );
+}
+
+/** Planned work clipped to the window, minus each phase's clipped pauses. */
+function sumPlannedWorkSec(
+  rows: readonly PlannedWorkClosedRow[],
+  pauseByPlannedWork: Map<string, number>,
+  bounds: ClientDayBounds,
+): number {
+  return rows.reduce((sum, row) => {
+    const wallSec = overlapSecFromIso(
+      row.startedAt,
+      row.endedAt,
+      bounds.dayStartMs,
+      bounds.dayEndMs,
+    );
+    return sum + wallSec - (pauseByPlannedWork.get(row.id) ?? 0);
+  }, 0);
+}
+
+/** Rest time clipped to the window, split by phase kind. */
+function sumRestSec(
+  rows: readonly RestClosedRow[],
+  bounds: ClientDayBounds,
+): { shortRestSec: number; longRestSec: number } {
+  let shortRestSec = 0;
+  let longRestSec = 0;
+  for (const row of rows) {
+    const restSec = overlapSecFromIso(
+      row.startedAt,
+      row.endedAt,
+      bounds.dayStartMs,
+      bounds.dayEndMs,
+    );
+    if (row.phaseKind === "long_rest") {
+      longRestSec += restSec;
+    } else {
+      shortRestSec += restSec;
+    }
+  }
+  return { shortRestSec, longRestSec };
+}
+
+/** Pause time clipped to the window, totalled and per planned-work phase. */
+function sumPauses(
+  pauseSlices: readonly PauseSliceClosedRow[],
+  bounds: ClientDayBounds,
+): { pausedSec: number; pauseByPlannedWork: Map<string, number> } {
+  let pausedSec = 0;
+  const pauseByPlannedWork = new Map<string, number>();
+  for (const slice of pauseSlices) {
+    const clipped = overlapSecFromIso(
+      slice.startedAt,
+      slice.endedAt,
+      bounds.dayStartMs,
+      bounds.dayEndMs,
+    );
+    pausedSec += clipped;
+    pauseByPlannedWork.set(
+      slice.plannedWorkPhaseId,
+      (pauseByPlannedWork.get(slice.plannedWorkPhaseId) ?? 0) + clipped,
+    );
+  }
+  return { pausedSec, pauseByPlannedWork };
+}
+
+/** Completed and extended cycle counts with owned extension duration. */
+function sumCycles(cycles: readonly CompletedCycleRow[]): {
+  cyclesCompleted: number;
+  cyclesExtended: number;
+  extendedCycleSec: number;
+} {
+  return {
+    cyclesCompleted: cycles.length,
+    cyclesExtended: cycles.filter((cycle) => cycle.extendedSec !== null).length,
+    extendedCycleSec: cycles.reduce(
+      (sum, cycle) => sum + (cycle.extendedSec ?? 0),
+      0,
+    ),
+  };
+}
+
+/** Completed sessions with their owned completed-cycle count. */
+function sumSessions(sessions: readonly CompletedSessionRow[]): {
+  sessionsCompleted: number;
+  completedSessionCycles: number;
+} {
+  return {
+    sessionsCompleted: sessions.length,
+    completedSessionCycles: sessions.reduce(
+      (sum, session) => sum + session.completedCycles,
+      0,
+    ),
+  };
+}

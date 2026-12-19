@@ -10,7 +10,7 @@ todos:
     status: completed
   - id: day-bounds
     content: Chained day bounds in clientDay.ts (a day starts where the previous stored day ended)
-    status: pending
+    status: completed
   - id: day-compute
     content: AnalyticsStore queries and one AnalyticsService day computation for the time splits and owned counts
     status: completed

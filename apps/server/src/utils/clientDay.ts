@@ -1,4 +1,5 @@
 import { DateTime } from "luxon";
+import { msToIso } from "./iso.js";
 
 /**
  * Client-timezone day helpers for analytics (`settings.timezone`).
@@ -58,5 +59,42 @@ export function dayBoundsIso(
     dayEnd,
     dayStartMs: start.toMillis(),
     dayEndMs: end.toMillis(),
+  };
+}
+
+/**
+ * UTC bounds for one client-timezone calendar day chained after the previous
+ * day: starts at `previousDayEnd` and ends at midnight after `clientDate` in
+ * `timeZone`. A label whose midnight is not after `previousDayEnd` produces a
+ * zero-length day (`dayEnd === dayStart`).
+ */
+export function chainedDayBoundsIso(
+  clientDate: string,
+  previousDayEnd: string,
+  timeZone: string,
+): ClientDayBounds {
+  const dayStartMs = Date.parse(previousDayEnd);
+  if (Number.isNaN(dayStartMs)) {
+    throw new Error(
+      `chainedDayBoundsIso: invalid previous day end ${previousDayEnd}`,
+    );
+  }
+
+  const nominalEnd = DateTime.fromISO(clientDate, { zone: timeZone })
+    .startOf("day")
+    .plus({ days: 1 });
+  if (!nominalEnd.isValid) {
+    throw new Error(
+      `chainedDayBoundsIso: invalid client date ${clientDate} in zone ${timeZone}`,
+    );
+  }
+
+  const nominalEndMs = nominalEnd.toMillis();
+  const dayEndMs = nominalEndMs > dayStartMs ? nominalEndMs : dayStartMs;
+  return {
+    dayStart: msToIso(dayStartMs),
+    dayEnd: msToIso(dayEndMs),
+    dayStartMs,
+    dayEndMs,
   };
 }
